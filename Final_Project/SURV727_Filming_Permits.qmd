@@ -1,0 +1,1103 @@
+---
+title: "Filming Permit Patterns Across New York City Boroughs and Months in 2024"
+author: "Kebo Zhao"
+format:
+  typst:
+    fontsize: 11pt
+    margin:
+      x: 0.85in
+      y: 0.70in
+    number-sections: true
+knitr:
+  opts_chunk:
+    dev: ragg_png
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+# Introduction
+
+Monthly filming permit counts show how much permitted activity was recorded in a borough. The mix of production categories gives a second measure of that activity. Two months can have the same number of permits even if one consists mostly of film permits and the other mostly of television permits. Looking at a borough's annual total can also obscure changes in the mix of permitted productions from month to month. Examining counts and production shares together makes those comparisons possible.
+
+This study asks how New York City's borough-months in 2024 can be grouped by the volume and production mix of filming permits. The unit of analysis is the borough-month, such as Staten Island in January 2024. Using the monthly permit count and the shares of permits classified as television, film, and commercial, the analysis identifies groups of borough-months with similar profiles and describes where and when those profiles occurred.
+
+# Methods
+
+## Data Source and Analytic Sample
+
+I chose the NYC Open Data *Film Permits* dataset from the Mayor’s Office of Media and Entertainment because it uses consistent fields for scheduled start date, borough, and production category across all five boroughs. The full 2024 calendar year gave each borough the same twelve months of observation, covering all four seasons.
+
+On December 8, 2026, I used the Socrata JSON API to retrieve 6,278 records with a scheduled start (`startdatetime`) in 2024. I kept the 4,966 “Shooting Permit” records to compare the same type of filming authorization across boroughs. I excluded 1,106 theater load-in/load-out records and 174 rigging permits because they cover support work. I also excluded 32 DCAS prep/shoot/wrap permits because they combine filming with other production stages.
+
+Each record represented one permit. The retained permits covered all 60 borough-months.
+
+## Data Wrangling and Feature Construction
+
+All 4,966 eligible records had distinct permit identifiers (`eventid`) and nonmissing borough and production category values. No records were removed during these checks. All production categories were retained when counting permits.
+
+```{r}
+#| label: verify-permit-sample
+#| eval: false
+#| include: false
+endpoint <- "https://data.cityofnewyork.us/resource/tg4x-b46p.json"
+date_filter <- paste(
+  "startdatetime >= '2024-01-01T00:00:00'",
+  "AND startdatetime < '2025-01-01T00:00:00'"
+)
+query_url <- paste0(endpoint, "?$where=", utils::URLencode(date_filter, reserved = TRUE),
+                    "&$order=eventid&$limit=50000")
+annual <- jsonlite::fromJSON(query_url)
+stopifnot(nrow(annual) > 0, nrow(annual) < 50000,
+          all(c("eventid", "eventtype", "borough", "category") %in% names(annual)))
+print(table(annual$eventtype, useNA = "ifany"))
+
+eligible <- subset(annual, eventtype == "Shooting Permit")
+id <- trimws(as.character(eligible$eventid))
+missing_id <- is.na(id) | id == ""
+missing_borough <- is.na(eligible$borough) | trimws(eligible$borough) == ""
+missing_category <- is.na(eligible$category) | trimws(eligible$category) == ""
+audit <- c(
+  annual_records = nrow(annual),
+  excluded_by_type = nrow(annual) - nrow(eligible),
+  eligible_permits = nrow(eligible),
+  missing_event_ids = sum(missing_id),
+  duplicate_id_rows = sum(duplicated(id[!missing_id])),
+  missing_boroughs = sum(missing_borough),
+  missing_categories = sum(missing_category)
+)
+print(audit)
+# 如果以后下载的数据出现异常，先检查原记录，避免自动删除或把同一条记录算作两次排除。
+stopifnot(!any(missing_id), !anyDuplicated(id), !any(missing_borough), !any(missing_category))
+print(c(retained_permits = nrow(eligible),
+        observed_borough_months = nrow(unique(data.frame(
+          borough = eligible$borough, month = substr(eligible$startdatetime, 1, 7)
+        )))))
+```
+
+```{r}
+#| label: permits-and-features
+#| include: false
+if (exists("eligible", inherits = FALSE)) {
+  borough_month <- eligible |>
+    dplyr::mutate(month = substr(startdatetime, 1, 7)) |>
+    dplyr::group_by(borough, month) |>
+    dplyr::summarise(
+      permit_count = dplyr::n(),
+      television_count = sum(category == "Television"),
+      film_count = sum(category == "Film"),
+      commercial_count = sum(category == "Commercial"),
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(
+      television_share = television_count / permit_count,
+      film_share = film_count / permit_count,
+      commercial_share = commercial_count / permit_count
+    )
+  stopifnot(sum(borough_month$permit_count) == nrow(eligible))
+} else {
+  borough_month <- read.csv("NYC_Filming_Permits_Borough_Month_2024.csv")
+}
+stopifnot(!anyDuplicated(borough_month[c("borough", "month")]),
+          nrow(borough_month) == 60,
+          all(borough_month$permit_count > 0),
+          sum(borough_month$permit_count) == 4966)
+monthly_counts <- borough_month$permit_count
+```
+
+Permits were grouped by borough and calendar month of scheduled start. Within each borough-month, I divided the number of permits classified as Television, Film, or Commercial by the total number of permits in that borough-month to obtain three separate shares. Other production categories remained in the denominator. Every borough-month had at least one permit, so all shares were defined.
+
+## K-means Clustering and Selection of K
+
+I used K-means to group borough-months with similar permit volumes and production mixes. Monthly counts ranged from 1 to 239, whereas category shares were measured on a 0–1 scale. I used ln(1 + count) to reduce the influence of differences between high-volume months. I then centered each of the four features and divided it by its sample standard deviation so that differences in measurement scale would not dominate the Euclidean distances. I compared two through eight clusters using mean silhouette width computed from Euclidean distances between the standardized observations. Each fit used seed 727 and 100 random starts. I selected the highest-scoring solution and examined group sizes, average permit counts, and average production shares in their original units.
+
+```{r}
+#| label: fit-clusters
+#| include: false
+features <- data.frame(
+  log_permits = log1p(borough_month$permit_count),
+  borough_month[c("television_share", "film_share", "commercial_share")]
+)
+x <- scale(features)
+distance <- dist(x, method = "euclidean")
+candidate_k <- 2:8
+fits <- list()
+profiles <- list()
+scores <- numeric(length(candidate_k))
+sizes <- character(length(candidate_k))
+
+for (i in seq_along(candidate_k)) {
+  k <- candidate_k[i]
+  set.seed(727)
+  fit <- kmeans(x, centers = k, nstart = 100, iter.max = 100)
+  fits[[i]] <- fit
+  scores[i] <- mean(cluster::silhouette(fit$cluster, distance)[, "sil_width"])
+  sizes[i] <- paste(sort(fit$size), collapse = " / ")
+
+  profiles[[i]] <- borough_month |>
+    dplyr::mutate(original_id = fit$cluster) |>
+    dplyr::group_by(original_id) |>
+    dplyr::summarise(
+      n = dplyr::n(),
+      mean_permits = mean(permit_count),
+      tv_pct = 100 * mean(television_share),
+      film_pct = 100 * mean(film_share),
+      commercial_pct = 100 * mean(commercial_share),
+      .groups = "drop"
+    ) |>
+    dplyr::arrange(mean_permits, original_id) |>
+    dplyr::mutate(k = k, cluster = dplyr::row_number(), .before = 1)
+}
+
+best_index <- which.max(scores)
+selected_k <- candidate_k[best_index]
+selected_profile <- profiles[[best_index]]
+borough_month$cluster <- match(fits[[best_index]]$cluster, selected_profile$original_id)
+candidate_profiles <- dplyr::bind_rows(profiles)
+k_comparison <- data.frame(
+  k = candidate_k, mean_silhouette = scores, sizes_ascending = sizes,
+  decision = ifelse(candidate_k == selected_k, "Selected: highest mean silhouette", "")
+)
+stopifnot(!anyNA(borough_month$cluster), sum(selected_profile$n) == nrow(borough_month))
+print(k_comparison)
+print(candidate_profiles, n = Inf)
+```
+
+# Results
+
+## Analytic Sample
+
+The analytic sample comprised 4,966 filming permits across 60 borough-months. The median was `r median(monthly_counts)` permits per borough-month. Counts ranged from `r min(monthly_counts)` in Staten Island in each of October, November, and December to `r max(monthly_counts)` in Manhattan in June.
+
+## Cluster Profiles
+
+The highest mean silhouette width was `r sprintf("%.3f", max(scores))` at K = `r selected_k`, compared with `r sprintf("%.3f", scores[candidate_k == 3])` at K = 3. The mean silhouette widths for K = 4 through 8 were all lower, ranging from `r sprintf("%.3f", min(scores[candidate_k >= 4]))` to `r sprintf("%.3f", max(scores[candidate_k >= 4]))`.
+
+```{r}
+#| label: prepare-cluster-outputs
+#| include: false
+library(ggplot2)
+stopifnot(selected_k == 2L)
+cluster_names <- c("C1 Film-heavy", "C2 TV-led")
+cluster_colors <- setNames(c("#97471F", "#216579"), cluster_names)
+borough_month$cluster_name <- factor(borough_month$cluster, levels = 1:2,
+                                     labels = cluster_names)
+profiles_final <- borough_month |>
+  dplyr::group_by(cluster_name) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    mean_permits = mean(permit_count),
+    television = 100 * mean(television_share),
+    film = 100 * mean(film_share),
+    commercial = 100 * mean(commercial_share),
+    .groups = "drop"
+  )
+stopifnot(identical(profiles_final$n, selected_profile$n),
+          sum(profiles_final$n) == 60L, !anyDuplicated(borough_month[c("borough","month")]))
+legend_text <- paste0(profiles_final$cluster_name, " (n = ", profiles_final$n, ")")
+library(grid)
+library(gridExtra)
+ink <- "#203039"
+muted <- "#4C6267"
+font_family <- "sans"
+figure_title <- function(title, subtitle) {
+  arrangeGrob(
+    textGrob(title, x = 0, hjust = 0, gp = gpar(fontfamily = font_family, fontsize = 15.5, fontface = "bold", col = ink)),
+    textGrob(subtitle, x = 0, hjust = 0, gp = gpar(fontfamily = font_family, fontsize = 9.3, col = muted)),
+    ncol = 1, heights = c(1, 0.7))
+}
+source_line <- function(text) textGrob(text, x = 0, hjust = 0,
+  gp = gpar(fontfamily = font_family, fontsize = 8, col = muted))
+panel_theme <- theme_minimal(base_family = font_family, base_size = 10) +
+  theme(panel.grid = element_blank(), legend.position = "none", axis.title = element_blank(),
+        plot.title = element_text(face = "bold", size = 11, colour = ink, margin = margin(b = 3)),
+        axis.text = element_text(colour = muted, size = 8),
+        plot.margin = margin(4, 8, 3, 3))
+dir.create("results", showWarnings = FALSE)
+write.csv(borough_month, "results/Borough_Month_Cluster_Labels.csv", row.names = FALSE)
+write.csv(dplyr::rename(profiles_final, television_pct = television, film_pct = film,
+                        commercial_pct = commercial),
+          "results/Table_1_Cluster_Profiles.csv", row.names = FALSE)
+```
+
+As shown in @tbl-cluster-profiles, C1 (Film-heavy, n = `r profiles_final$n[1]`) averaged `r sprintf("%.2f", profiles_final$mean_permits[1])` permits per borough-month, compared with `r sprintf("%.2f", profiles_final$mean_permits[2])` in C2 (TV-led, n = `r profiles_final$n[2]`). The mean share of film permits was `r sprintf("%.1f", profiles_final$film[1])`% in C1 and `r sprintf("%.1f", profiles_final$film[2])`% in C2 (@fig-production-mix). These percentages were calculated by averaging the category shares across borough-months within each cluster, giving every borough-month equal weight. All other production categories combined accounted for an average of `r sprintf("%.1f", with(subset(borough_month, cluster == 2L), 100 * mean(1 - television_share - film_share - commercial_share)))`% of permits in C2.
+
+```{r}
+#| label: tbl-cluster-profiles
+#| tbl-colwidths: [26, 7, 18, 14, 14, 21]
+#| tbl-cap: "Permit volume and production mix by cluster. Counts and shares are averaged across borough-months."
+#| results: asis
+display_table <- as.data.frame(profiles_final)
+display_table$n <- as.character(display_table$n)
+display_table$cluster_name <- sprintf(
+  '`#text(fill: rgb("%s"), weight: "bold")[%s]`{=typst}',
+  unname(cluster_colors[as.character(display_table$cluster_name)]),
+  as.character(display_table$cluster_name))
+knitr::kable(display_table, format = "pipe", align = c("l", rep("r", 5)),
+             col.names = c("Cluster", "n", "Mean permits", "TV (%)", "Film (%)", "Commercial (%)"),
+             digits = c(0, 0, 2, 1, 1, 1), format.args = list(nsmall = 1))
+```
+
+```{r}
+#| label: fig-production-mix
+#| fig-cap: "Distributions of monthly permit counts and category shares. Each borough-month has equal weight. Other production categories are included in the denominator."
+#| fig-width: 7.2
+#| fig-height: 3.7
+#| fig-dpi: 360
+# The dot x-coordinates are observed values. Within narrow x bins, ties and
+# nearby points are spread vertically to make stacked observations visible.
+profile_panel <- function(column, title, percent = TRUE) {
+  z <- borough_month
+  z$value <- z[[column]] * if (percent) 100 else 1
+  axis_max <- if (percent) 100 else 250
+  breaks <- if (percent) c(0, 25, 50, 75, 100) else c(0, 50, 100, 150, 200, 250)
+  z$lane <- 3 - z$cluster
+  z <- z |>
+    dplyr::arrange(value, borough, month) |>
+    dplyr::group_by(cluster_name, bin = round(value / (axis_max / 30))) |>
+    dplyr::mutate(offset = (dplyr::row_number() - (dplyr::n() + 1) / 2) *
+                     min(0.085, 0.50 / max(1, dplyr::n() - 1))) |>
+    dplyr::ungroup()
+  means <- z |>
+    dplyr::group_by(cluster_name, lane) |>
+    dplyr::summarise(value = mean(value), .groups = "drop")
+  means$label <- if (percent) sprintf("%.1f%%", means$value) else sprintf("%.2f", means$value)
+  ggplot(z, aes(value, lane)) +
+    geom_hline(yintercept = 1:2, colour = "#DFE8E7", linewidth = 0.45) +
+    geom_point(aes(y = lane + offset, colour = cluster_name), shape = 16,
+               size = 1.6, alpha = 0.58) +
+    geom_point(data = means, aes(fill = cluster_name), shape = 23, colour = "white",
+               size = 3.7, stroke = 0.75) +
+    geom_text(data = means, aes(y = lane + 0.37, label = label, colour = cluster_name),
+              fontface = "bold", size = 2.9) +
+    scale_colour_manual(values = cluster_colors) + scale_fill_manual(values = cluster_colors) +
+    scale_y_continuous(breaks = 1:2, labels = c("C2", "C1"), limits = c(0.57, 2.57),
+                       expand = c(0, 0)) +
+    scale_x_continuous(breaks = breaks, labels = if (percent) scales::label_percent(scale = 1) else waiver(),
+                       limits = c(-0.10, 1.10) * axis_max, expand = c(0, 0)) +
+    labs(title = title) + panel_theme +
+    theme(panel.grid.major.x = element_line(colour = "#EDF0EE", linewidth = 0.26),
+          axis.text.y = element_text(face = "bold", colour = ink),
+          axis.ticks.x = element_line(colour = "#B7C4C5", linewidth = 0.32),
+          axis.line.x = element_line(colour = "#CFD8D6", linewidth = 0.32))
+}
+figure1 <- arrangeGrob(
+  figure_title("Permit volume and production mix within each cluster",
+               "Each dot is one borough-month. Labeled diamonds show cluster means."),
+  arrangeGrob(profile_panel("permit_count", "Monthly permits", FALSE),
+              profile_panel("film_share", "Film share"),
+              profile_panel("television_share", "Television share"),
+              profile_panel("commercial_share", "Commercial share"), ncol = 2),
+  source_line(paste(legend_text, collapse = "     •     ")),
+  source_line("Source: NYC Open Data, Film Permits (2024)."),
+  ncol = 1, heights = unit.c(unit(0.52, "in"), unit(1, "null"), unit(0.22, "in"), unit(0.18, "in")))
+ggsave("results/Figure_1_Production_Mix.png", figure1, width = 7.2, height = 3.7,
+       dpi = 360, device = ragg::agg_png, bg = "white")
+grid.newpage()
+grid.draw(figure1)
+```
+
+## Distribution Across Boroughs and Months
+
+@fig-borough-month shows that all seven C1 borough-months were in Staten Island, from January through April and again from October through December. Staten Island belonged to C2 from May through September. The other four boroughs were assigned to C2 in every month of 2024.
+
+```{r}
+#| label: fig-borough-month
+#| fig-cap: "Cluster assignments in January and July and monthly permit counts across all five boroughs. Cell color identifies the cluster. Each cell represents one borough-month."
+#| fig-width: 7.2
+#| fig-height: 5.35
+#| fig-dpi: 360
+# Generalized shoreline outlines from NYC Department of City Planning via
+# https://github.com/codeforgermany/click_that_hood/blob/main/public/data/new-york-city-boroughs.geojson
+# Embedded for offline rendering. Local x/y are in km under a latitude-adjusted
+# equirectangular projection. Shoreline simplified to 180 m for this figure.
+outlines <- read.csv(text = "borough,ring,x,y
+Staten Island,0,15.01,18.71
+Staten Island,0,15.90,18.35
+Staten Island,0,15.78,16.71
+Staten Island,0,16.20,16.55
+Staten Island,0,15.79,16.68
+Staten Island,0,15.85,16.08
+Staten Island,0,17.40,14.00
+Staten Island,0,17.54,13.32
+Staten Island,0,15.75,10.93
+Staten Island,0,14.26,9.65
+Staten Island,0,13.10,8.12
+Staten Island,0,12.88,8.25
+Staten Island,0,12.42,7.55
+Staten Island,0,11.61,7.20
+Staten Island,0,10.39,5.48
+Staten Island,0,10.10,6.14
+Staten Island,0,10.64,6.18
+Staten Island,0,11.19,6.88
+Staten Island,0,10.73,7.43
+Staten Island,0,9.94,6.92
+Staten Island,0,10.02,6.35
+Staten Island,0,6.96,4.36
+Staten Island,0,6.34,4.37
+Staten Island,0,5.47,3.33
+Staten Island,0,5.12,3.67
+Staten Island,0,4.42,3.54
+Staten Island,0,3.58,2.60
+Staten Island,0,0.91,1.84
+Staten Island,0,0.38,3.10
+Staten Island,0,0.80,4.02
+Staten Island,0,1.70,4.46
+Staten Island,0,1.35,4.99
+Staten Island,0,1.52,6.04
+Staten Island,0,1.01,7.02
+Staten Island,0,2.47,8.40
+Staten Island,0,3.49,8.30
+Staten Island,0,4.05,8.72
+Staten Island,0,4.67,12.15
+Staten Island,0,5.27,12.99
+Staten Island,0,4.83,14.26
+Staten Island,0,5.00,16.72
+Staten Island,0,5.52,17.50
+Staten Island,0,6.75,18.38
+Staten Island,0,6.79,18.01
+Staten Island,0,7.23,18.36
+Staten Island,0,7.48,18.11
+Staten Island,0,7.34,17.85
+Staten Island,0,7.93,18.06
+Staten Island,0,8.25,17.65
+Staten Island,0,8.89,17.70
+Staten Island,0,9.05,17.47
+Staten Island,0,9.17,17.72
+Staten Island,0,9.41,17.51
+Staten Island,0,10.60,18.00
+Staten Island,0,11.22,17.72
+Staten Island,0,12.68,18.40
+Staten Island,0,15.01,18.71
+Queens,1,39.31,14.20
+Queens,1,39.08,13.80
+Queens,1,38.46,13.85
+Queens,1,38.38,14.09
+Queens,1,38.69,14.48
+Queens,1,39.31,14.20
+Queens,2,41.64,14.93
+Queens,2,42.18,14.55
+Queens,2,42.07,14.35
+Queens,2,43.40,14.68
+Queens,2,44.04,13.65
+Queens,2,44.05,13.09
+Queens,2,43.73,12.98
+Queens,2,44.05,13.05
+Queens,2,44.09,12.72
+Queens,2,37.68,11.51
+Queens,2,32.89,9.36
+Queens,2,29.80,8.41
+Queens,2,26.95,6.87
+Queens,2,27.02,8.29
+Queens,2,28.18,9.07
+Queens,2,29.37,9.55
+Queens,2,30.26,9.22
+Queens,2,31.01,9.85
+Queens,2,32.27,9.88
+Queens,2,34.57,11.36
+Queens,2,35.51,11.33
+Queens,2,37.01,11.87
+Queens,2,38.01,12.63
+Queens,2,38.34,12.32
+Queens,2,38.15,12.70
+Queens,2,38.31,12.85
+Queens,2,38.62,12.53
+Queens,2,38.38,13.00
+Queens,2,38.57,13.22
+Queens,2,39.47,13.34
+Queens,2,39.96,13.71
+Queens,2,39.64,13.25
+Queens,2,39.69,12.76
+Queens,2,40.63,14.42
+Queens,2,41.00,14.33
+Queens,2,40.96,13.82
+Queens,2,40.40,13.09
+Queens,2,40.94,13.54
+Queens,2,41.05,13.13
+Queens,2,41.51,13.10
+Queens,2,41.26,13.28
+Queens,2,41.44,14.39
+Queens,2,41.00,14.66
+Queens,2,41.64,14.93
+Queens,3,39.01,16.39
+Queens,3,39.19,16.25
+Queens,3,38.89,16.02
+Queens,3,39.36,16.14
+Queens,3,38.83,15.41
+Queens,3,38.68,15.56
+Queens,3,38.72,15.11
+Queens,3,38.39,14.84
+Queens,3,38.23,16.00
+Queens,3,39.01,16.39
+Queens,4,36.85,17.68
+Queens,4,37.05,16.65
+Queens,4,37.46,16.08
+Queens,4,37.23,15.86
+Queens,4,37.50,15.73
+Queens,4,37.32,15.29
+Queens,4,37.64,14.96
+Queens,4,37.58,14.29
+Queens,4,37.03,12.76
+Queens,4,36.09,12.75
+Queens,4,35.88,12.85
+Queens,4,36.09,13.10
+Queens,4,37.01,13.34
+Queens,4,36.76,13.43
+Queens,4,37.17,14.51
+Queens,4,37.07,14.71
+Queens,4,37.00,14.29
+Queens,4,36.67,14.92
+Queens,4,35.95,14.94
+Queens,4,36.20,16.98
+Queens,4,36.00,17.63
+Queens,4,36.64,17.32
+Queens,4,36.85,17.68
+Queens,5,37.09,35.70
+Queens,5,37.67,35.26
+Queens,5,39.13,35.11
+Queens,5,39.43,34.34
+Queens,5,40.36,34.60
+Queens,5,40.24,35.02
+Queens,5,40.78,35.19
+Queens,5,41.30,34.30
+Queens,5,41.00,34.11
+Queens,5,40.82,34.30
+Queens,5,41.63,33.34
+Queens,5,41.77,32.67
+Queens,5,43.49,30.75
+Queens,5,42.62,31.97
+Queens,5,42.58,33.10
+Queens,5,42.98,33.68
+Queens,5,47.15,30.11
+Queens,5,47.26,28.83
+Queens,5,46.62,27.56
+Queens,5,44.70,26.93
+Queens,5,44.99,25.57
+Queens,5,45.10,22.19
+Queens,5,44.87,20.35
+Queens,5,45.13,19.13
+Queens,5,43.77,18.56
+Queens,5,43.89,17.25
+Queens,5,43.57,17.68
+Queens,5,43.30,17.45
+Queens,5,43.27,18.15
+Queens,5,42.64,18.66
+Queens,5,43.26,17.95
+Queens,5,43.17,17.28
+Queens,5,41.78,16.61
+Queens,5,41.29,15.57
+Queens,5,41.21,15.97
+Queens,5,40.92,15.49
+Queens,5,41.21,15.97
+Queens,5,40.58,16.38
+Queens,5,40.07,15.58
+Queens,5,40.44,14.86
+Queens,5,39.55,14.19
+Queens,5,38.76,14.67
+Queens,5,39.28,15.86
+Queens,5,39.70,15.86
+Queens,5,40.29,16.71
+Queens,5,39.71,17.15
+Queens,5,38.98,16.80
+Queens,5,39.60,17.16
+Queens,5,39.48,17.33
+Queens,5,37.03,18.81
+Queens,5,36.94,19.95
+Queens,5,37.87,20.09
+Queens,5,37.25,20.25
+Queens,5,36.84,20.02
+Queens,5,36.87,18.68
+Queens,5,36.21,19.08
+Queens,5,36.28,19.99
+Queens,5,36.14,19.45
+Queens,5,36.21,19.82
+Queens,5,36.01,19.80
+Queens,5,36.20,18.74
+Queens,5,35.91,18.69
+Queens,5,35.55,20.29
+Queens,5,35.79,18.40
+Queens,5,34.65,18.25
+Queens,5,34.40,18.61
+Queens,5,34.65,19.06
+Queens,5,34.10,19.05
+Queens,5,33.64,19.62
+Queens,5,33.79,19.84
+Queens,5,33.49,19.82
+Queens,5,33.96,20.03
+Queens,5,33.89,20.40
+Queens,5,34.12,20.45
+Queens,5,33.96,21.31
+Queens,5,33.73,21.27
+Queens,5,33.25,22.45
+Queens,5,33.01,23.92
+Queens,5,30.68,22.50
+Queens,5,29.89,23.81
+Queens,5,30.02,23.99
+Queens,5,28.54,25.51
+Queens,5,28.35,26.15
+Queens,5,28.65,26.24
+Queens,5,28.26,26.95
+Queens,5,28.66,27.10
+Queens,5,27.17,27.86
+Queens,5,26.51,28.63
+Queens,5,27.13,29.24
+Queens,5,26.40,28.68
+Queens,5,25.10,28.78
+Queens,5,25.59,29.90
+Queens,5,25.90,29.77
+Queens,5,25.64,29.99
+Queens,5,26.71,31.64
+Queens,5,27.44,32.25
+Queens,5,27.31,33.02
+Queens,5,27.97,32.98
+Queens,5,29.55,34.58
+Queens,5,30.73,33.99
+Queens,5,30.17,33.39
+Queens,5,30.86,33.83
+Queens,5,30.78,33.53
+Queens,5,31.09,33.60
+Queens,5,31.27,32.64
+Queens,5,31.74,32.71
+Queens,5,31.66,33.36
+Queens,5,32.18,33.43
+Queens,5,32.10,33.68
+Queens,5,32.48,33.53
+Queens,5,33.09,34.18
+Queens,5,32.70,33.45
+Queens,5,34.18,32.49
+Queens,5,33.91,32.28
+Queens,5,34.08,32.12
+Queens,5,33.53,31.89
+Queens,5,33.86,31.36
+Queens,5,34.02,31.59
+Queens,5,33.88,31.35
+Queens,5,34.55,31.07
+Queens,5,35.52,31.80
+Queens,5,34.79,31.89
+Queens,5,34.49,32.45
+Queens,5,34.69,33.14
+Queens,5,34.41,33.27
+Queens,5,34.67,33.61
+Queens,5,34.16,33.58
+Queens,5,33.80,33.98
+Queens,5,34.36,34.27
+Queens,5,34.29,34.92
+Queens,5,34.68,34.85
+Queens,5,35.21,35.24
+Queens,5,35.31,35.07
+Queens,5,35.63,35.42
+Queens,5,35.43,35.32
+Queens,5,35.68,34.36
+Queens,5,36.04,34.31
+Queens,5,36.47,34.79
+Queens,5,36.34,35.23
+Queens,5,37.09,35.70
+Brooklyn,6,33.16,11.35
+Brooklyn,6,32.82,11.88
+Brooklyn,6,33.22,12.44
+Brooklyn,6,33.65,12.01
+Brooklyn,6,33.16,11.35
+Brooklyn,7,34.40,13.05
+Brooklyn,7,33.72,12.95
+Brooklyn,7,33.48,13.38
+Brooklyn,7,33.66,13.63
+Brooklyn,7,34.20,13.55
+Brooklyn,7,34.54,13.21
+Brooklyn,7,34.40,13.05
+Brooklyn,8,34.16,15.14
+Brooklyn,8,34.16,14.81
+Brooklyn,8,34.63,15.03
+Brooklyn,8,34.59,14.48
+Brooklyn,8,34.17,14.02
+Brooklyn,8,33.82,14.60
+Brooklyn,8,34.06,14.81
+Brooklyn,8,33.88,15.23
+Brooklyn,8,34.16,15.14
+Brooklyn,9,35.19,15.32
+Brooklyn,9,35.06,15.00
+Brooklyn,9,35.60,14.88
+Brooklyn,9,35.38,13.97
+Brooklyn,9,34.84,13.75
+Brooklyn,9,34.45,14.11
+Brooklyn,9,34.79,14.37
+Brooklyn,9,34.93,15.32
+Brooklyn,9,35.19,15.32
+Brooklyn,10,32.84,15.23
+Brooklyn,10,32.22,15.06
+Brooklyn,10,32.51,15.97
+Brooklyn,10,33.18,16.44
+Brooklyn,10,33.23,15.40
+Brooklyn,10,32.84,15.23
+Brooklyn,11,34.83,16.58
+Brooklyn,11,34.62,16.26
+Brooklyn,11,35.15,15.92
+Brooklyn,11,33.45,15.33
+Brooklyn,11,33.67,16.03
+Brooklyn,11,33.47,15.94
+Brooklyn,11,33.48,16.23
+Brooklyn,11,33.73,16.14
+Brooklyn,11,34.05,16.58
+Brooklyn,11,34.83,16.58
+Brooklyn,12,34.84,16.90
+Brooklyn,12,34.72,16.69
+Brooklyn,12,33.88,16.73
+Brooklyn,12,34.09,17.25
+Brooklyn,12,34.88,17.65
+Brooklyn,12,35.15,17.40
+Brooklyn,12,34.84,16.90
+Brooklyn,13,25.79,28.81
+Brooklyn,13,26.46,28.57
+Brooklyn,13,26.41,28.29
+Brooklyn,13,26.54,28.54
+Brooklyn,13,26.81,28.40
+Brooklyn,13,27.17,27.77
+Brooklyn,13,27.92,27.51
+Brooklyn,13,28.31,26.59
+Brooklyn,13,27.67,26.13
+Brooklyn,13,27.57,25.68
+Brooklyn,13,27.82,25.43
+Brooklyn,13,27.78,26.12
+Brooklyn,13,28.39,26.39
+Brooklyn,13,28.54,25.51
+Brooklyn,13,30.02,23.99
+Brooklyn,13,29.89,23.81
+Brooklyn,13,30.68,22.50
+Brooklyn,13,32.58,23.82
+Brooklyn,13,33.05,23.88
+Brooklyn,13,33.25,22.45
+Brooklyn,13,33.73,21.27
+Brooklyn,13,33.96,21.31
+Brooklyn,13,34.12,20.45
+Brooklyn,13,33.48,19.68
+Brooklyn,13,34.02,18.97
+Brooklyn,13,34.00,18.20
+Brooklyn,13,33.52,18.08
+Brooklyn,13,33.28,17.66
+Brooklyn,13,32.13,19.42
+Brooklyn,13,33.09,17.58
+Brooklyn,13,32.54,17.42
+Brooklyn,13,31.14,18.83
+Brooklyn,13,32.31,17.34
+Brooklyn,13,31.76,16.78
+Brooklyn,13,31.76,16.41
+Brooklyn,13,31.44,16.49
+Brooklyn,13,30.74,15.85
+Brooklyn,13,28.91,16.84
+Brooklyn,13,30.68,15.73
+Brooklyn,13,30.73,14.96
+Brooklyn,13,31.15,14.77
+Brooklyn,13,30.89,14.59
+Brooklyn,13,31.25,14.62
+Brooklyn,13,30.95,14.09
+Brooklyn,13,30.40,13.96
+Brooklyn,13,30.27,14.65
+Brooklyn,13,29.64,15.28
+Brooklyn,13,30.25,13.98
+Brooklyn,13,29.65,14.08
+Brooklyn,13,29.68,13.80
+Brooklyn,13,29.23,13.79
+Brooklyn,13,28.94,14.32
+Brooklyn,13,29.18,15.01
+Brooklyn,13,28.74,14.20
+Brooklyn,13,29.63,13.52
+Brooklyn,13,31.74,13.96
+Brooklyn,13,32.35,11.67
+Brooklyn,13,32.10,11.14
+Brooklyn,13,30.76,10.76
+Brooklyn,13,30.47,11.97
+Brooklyn,13,29.41,11.80
+Brooklyn,13,29.11,13.21
+Brooklyn,13,28.57,13.56
+Brooklyn,13,28.29,13.32
+Brooklyn,13,27.84,13.79
+Brooklyn,13,27.76,13.54
+Brooklyn,13,29.19,12.14
+Brooklyn,13,28.29,11.75
+Brooklyn,13,28.01,11.98
+Brooklyn,13,28.36,12.36
+Brooklyn,13,27.97,12.07
+Brooklyn,13,27.63,12.78
+Brooklyn,13,27.75,11.88
+Brooklyn,13,28.25,11.64
+Brooklyn,13,29.24,11.80
+Brooklyn,13,29.33,11.49
+Brooklyn,13,28.92,11.47
+Brooklyn,13,29.41,11.32
+Brooklyn,13,25.87,11.45
+Brooklyn,13,27.63,11.26
+Brooklyn,13,27.76,10.69
+Brooklyn,13,23.39,10.18
+Brooklyn,13,23.35,9.96
+Brooklyn,13,23.31,10.16
+Brooklyn,13,21.77,9.96
+Brooklyn,13,21.69,10.25
+Brooklyn,13,20.93,10.55
+Brooklyn,13,20.98,11.13
+Brooklyn,13,21.43,11.34
+Brooklyn,13,22.92,10.99
+Brooklyn,13,23.12,11.31
+Brooklyn,13,22.96,11.08
+Brooklyn,13,22.65,11.24
+Brooklyn,13,22.77,11.63
+Brooklyn,13,21.93,11.46
+Brooklyn,13,21.98,11.81
+Brooklyn,13,22.44,12.09
+Brooklyn,13,21.91,11.84
+Brooklyn,13,22.08,12.62
+Brooklyn,13,21.85,12.51
+Brooklyn,13,21.02,13.42
+Brooklyn,13,19.41,13.87
+Brooklyn,13,18.90,14.38
+Brooklyn,13,18.43,15.63
+Brooklyn,13,18.67,17.75
+Brooklyn,13,19.07,18.27
+Brooklyn,13,19.56,18.24
+Brooklyn,13,19.75,18.49
+Brooklyn,13,19.46,18.77
+Brooklyn,13,19.86,18.58
+Brooklyn,13,19.75,19.01
+Brooklyn,13,20.02,19.03
+Brooklyn,13,19.80,19.21
+Brooklyn,13,20.15,19.00
+Brooklyn,13,19.99,19.36
+Brooklyn,13,20.44,19.36
+Brooklyn,13,20.27,19.63
+Brooklyn,13,20.54,19.50
+Brooklyn,13,20.33,19.72
+Brooklyn,13,20.67,19.68
+Brooklyn,13,20.63,20.10
+Brooklyn,13,20.94,19.90
+Brooklyn,13,20.88,20.24
+Brooklyn,13,21.22,19.96
+Brooklyn,13,21.14,20.38
+Brooklyn,13,21.65,20.27
+Brooklyn,13,21.30,20.55
+Brooklyn,13,21.64,20.32
+Brooklyn,13,21.53,20.58
+Brooklyn,13,21.85,20.34
+Brooklyn,13,21.98,20.50
+Brooklyn,13,21.70,20.73
+Brooklyn,13,22.05,21.31
+Brooklyn,13,21.70,20.83
+Brooklyn,13,21.36,20.69
+Brooklyn,13,21.48,21.23
+Brooklyn,13,21.31,20.80
+Brooklyn,13,21.11,20.96
+Brooklyn,13,20.97,20.58
+Brooklyn,13,20.52,20.55
+Brooklyn,13,20.31,21.31
+Brooklyn,13,20.55,20.56
+Brooklyn,13,21.07,21.03
+Brooklyn,13,20.62,21.24
+Brooklyn,13,20.85,21.50
+Brooklyn,13,20.57,21.45
+Brooklyn,13,20.68,21.65
+Brooklyn,13,20.36,21.38
+Brooklyn,13,20.32,22.20
+Brooklyn,13,20.86,22.64
+Brooklyn,13,20.85,22.29
+Brooklyn,13,21.13,22.60
+Brooklyn,13,20.94,22.67
+Brooklyn,13,21.86,23.37
+Brooklyn,13,22.40,24.95
+Brooklyn,13,23.77,25.13
+Brooklyn,13,23.99,24.42
+Brooklyn,13,24.21,24.65
+Brooklyn,13,24.41,24.46
+Brooklyn,13,24.24,24.77
+Brooklyn,13,24.52,24.52
+Brooklyn,13,24.09,25.32
+Brooklyn,13,24.38,25.11
+Brooklyn,13,24.28,25.47
+Brooklyn,13,24.69,24.85
+Brooklyn,13,24.48,25.63
+Brooklyn,13,24.71,26.35
+Brooklyn,13,25.14,27.26
+Brooklyn,13,25.49,27.20
+Brooklyn,13,25.18,27.34
+Brooklyn,13,25.13,28.25
+Brooklyn,13,25.79,28.81
+Manhattan,14,20.53,23.72
+Manhattan,14,20.94,23.63
+Manhattan,14,20.91,23.27
+Manhattan,14,20.00,22.56
+Manhattan,14,19.71,22.93
+Manhattan,14,20.53,23.72
+Manhattan,15,26.86,32.14
+Manhattan,15,25.19,29.96
+Manhattan,15,26.99,32.58
+Manhattan,15,26.86,32.14
+Manhattan,16,28.58,35.68
+Manhattan,16,29.17,35.10
+Manhattan,16,29.11,34.70
+Manhattan,16,28.32,33.62
+Manhattan,16,28.01,33.46
+Manhattan,16,27.43,33.69
+Manhattan,16,27.65,34.44
+Manhattan,16,28.22,34.67
+Manhattan,16,28.03,34.58
+Manhattan,16,28.08,35.63
+Manhattan,16,28.58,35.68
+Manhattan,17,28.16,44.22
+Manhattan,17,28.49,44.12
+Manhattan,17,28.59,43.71
+Manhattan,17,28.62,43.98
+Manhattan,17,29.50,43.53
+Manhattan,17,28.74,42.12
+Manhattan,17,28.56,42.26
+Manhattan,17,27.44,39.50
+Manhattan,17,27.49,36.65
+Manhattan,17,27.91,35.12
+Manhattan,17,26.73,33.73
+Manhattan,17,26.76,32.77
+Manhattan,17,24.36,29.34
+Manhattan,17,24.09,28.46
+Manhattan,17,24.35,27.51
+Manhattan,17,23.91,25.75
+Manhattan,17,22.11,25.41
+Manhattan,17,21.24,24.54
+Manhattan,17,20.67,24.50
+Manhattan,17,20.31,25.14
+Manhattan,17,20.53,26.53
+Manhattan,17,20.84,26.57
+Manhattan,17,20.96,27.34
+Manhattan,17,20.66,27.40
+Manhattan,17,20.97,27.40
+Manhattan,17,20.73,27.63
+Manhattan,17,21.02,28.14
+Manhattan,17,20.76,28.17
+Manhattan,17,21.04,28.18
+Manhattan,17,20.88,29.00
+Manhattan,17,21.14,28.99
+Manhattan,17,20.92,29.31
+Manhattan,17,21.19,29.35
+Manhattan,17,20.95,29.53
+Manhattan,17,21.15,29.55
+Manhattan,17,21.10,30.35
+Manhattan,17,21.54,30.89
+Manhattan,17,21.35,31.05
+Manhattan,17,21.86,31.52
+Manhattan,17,21.68,31.66
+Manhattan,17,21.98,31.53
+Manhattan,17,21.75,31.75
+Manhattan,17,22.09,31.75
+Manhattan,17,21.81,31.91
+Manhattan,17,22.11,31.79
+Manhattan,17,21.89,32.05
+Manhattan,17,22.18,31.93
+Manhattan,17,21.97,32.19
+Manhattan,17,22.19,32.11
+Manhattan,17,22.03,32.30
+Manhattan,17,22.37,32.41
+Manhattan,17,22.22,32.64
+Manhattan,17,22.44,32.52
+Manhattan,17,22.27,32.69
+Manhattan,17,22.60,32.82
+Manhattan,17,22.88,33.33
+Manhattan,17,22.66,33.31
+Manhattan,17,25.47,38.06
+Manhattan,17,26.49,40.46
+Manhattan,17,26.42,41.20
+Manhattan,17,26.85,41.57
+Manhattan,17,28.16,44.22
+Bronx,18,31.32,35.44
+Bronx,18,32.73,34.59
+Bronx,18,32.78,34.12
+Bronx,18,32.21,33.96
+Bronx,18,31.31,34.18
+Bronx,18,30.99,34.79
+Bronx,18,31.32,35.44
+Bronx,19,39.65,42.10
+Bronx,19,40.48,40.80
+Bronx,19,40.23,40.53
+Bronx,19,40.52,40.46
+Bronx,19,40.22,40.44
+Bronx,19,40.49,40.45
+Bronx,19,40.27,39.62
+Bronx,19,39.52,40.78
+Bronx,19,39.71,41.29
+Bronx,19,39.40,41.32
+Bronx,19,39.63,41.48
+Bronx,19,39.43,41.42
+Bronx,19,39.40,41.86
+Bronx,19,39.65,42.10
+Bronx,20,32.67,47.20
+Bronx,20,33.80,46.76
+Bronx,20,34.51,47.86
+Bronx,20,34.31,47.54
+Bronx,20,35.33,47.17
+Bronx,20,35.58,46.04
+Bronx,20,39.41,44.85
+Bronx,20,39.04,43.94
+Bronx,20,38.61,43.42
+Bronx,20,38.54,43.65
+Bronx,20,38.57,43.27
+Bronx,20,38.11,43.50
+Bronx,20,38.57,42.90
+Bronx,20,39.26,43.72
+Bronx,20,39.42,44.40
+Bronx,20,39.71,44.62
+Bronx,20,39.71,44.37
+Bronx,20,40.14,44.30
+Bronx,20,39.91,43.67
+Bronx,20,40.21,43.79
+Bronx,20,40.24,43.44
+Bronx,20,39.55,43.16
+Bronx,20,39.51,42.35
+Bronx,20,38.93,41.69
+Bronx,20,38.80,40.94
+Bronx,20,38.42,42.43
+Bronx,20,38.18,42.09
+Bronx,20,37.55,42.60
+Bronx,20,37.79,41.61
+Bronx,20,37.44,41.60
+Bronx,20,37.38,41.29
+Bronx,20,37.56,40.64
+Bronx,20,37.84,40.78
+Bronx,20,37.61,40.38
+Bronx,20,37.28,40.51
+Bronx,20,37.58,40.19
+Bronx,20,37.57,39.03
+Bronx,20,37.99,38.72
+Bronx,20,37.64,38.27
+Bronx,20,38.24,38.41
+Bronx,20,38.43,37.70
+Bronx,20,39.05,37.34
+Bronx,20,38.57,36.97
+Bronx,20,38.23,37.42
+Bronx,20,38.40,37.02
+Bronx,20,39.59,36.40
+Bronx,20,39.58,36.06
+Bronx,20,37.46,37.12
+Bronx,20,36.28,36.79
+Bronx,20,36.16,36.13
+Bronx,20,35.66,36.27
+Bronx,20,35.25,38.82
+Bronx,20,35.54,39.33
+Bronx,20,35.47,39.98
+Bronx,20,35.19,38.90
+Bronx,20,35.45,37.80
+Bronx,20,34.93,36.77
+Bronx,20,34.15,37.17
+Bronx,20,34.68,36.95
+Bronx,20,34.72,36.11
+Bronx,20,34.08,36.10
+Bronx,20,33.85,36.73
+Bronx,20,33.81,36.49
+Bronx,20,33.11,36.76
+Bronx,20,32.37,37.38
+Bronx,20,33.08,36.33
+Bronx,20,32.72,35.60
+Bronx,20,31.65,35.82
+Bronx,20,30.80,36.35
+Bronx,20,30.20,36.13
+Bronx,20,29.39,35.21
+Bronx,20,28.05,35.88
+Bronx,20,27.66,36.51
+Bronx,20,27.60,39.55
+Bronx,20,29.82,44.01
+Bronx,20,29.51,44.37
+Bronx,20,28.89,44.00
+Bronx,20,28.28,44.36
+Bronx,20,29.41,48.23
+Bronx,20,29.51,48.43
+Bronx,20,32.67,47.20")
+# Four direct labels sit within their boroughs; Manhattan has an external label.
+labels_map <- data.frame(
+  borough = c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island"),
+  x = c(32.7, 24.8, 11.5, 38.4, 9.2), y = c(40.9, 18.3, 33.4, 27.1, 11.8))
+month_ids <- c("2024-01", "2024-07")
+map_rows <- subset(borough_month, month %in% month_ids)
+map_rows$panel <- factor(map_rows$month, levels = month_ids, labels = c("January", "July"))
+# Restore polygon vertex order after the attribute join.
+outlines$vertex <- seq_len(nrow(outlines))
+map_data <- dplyr::left_join(map_rows[c("borough", "cluster_name", "panel")],
+                             outlines, by = "borough", relationship = "many-to-many") |>
+  dplyr::arrange(panel, ring, vertex)
+labels_map <- merge(map_rows, labels_map, by = "borough", sort = FALSE)
+labels_map$label <- with(labels_map, paste(borough, permit_count, sep = "\n"))
+si_map <- labels_map$borough == "Staten Island"
+si_kind <- with(labels_map[si_map, ], ifelse(film_count == permit_count, "all film",
+                                            ifelse(television_count == permit_count, "all TV", "mixed")))
+labels_map$label[si_map] <- paste0(labels_map$label[si_map], " · ", si_kind)
+map_colours <- setNames(c("#EDCEAA", "#C2DCDD"), cluster_names)
+maps <- ggplot(map_data) +
+  geom_polygon(aes(x, y, group = ring, fill = cluster_name), colour = "white", linewidth = 0.27) +
+  annotate("segment", x = 16, xend = 24.3, y = 33.4, yend = 33.4, colour = muted, linewidth = 0.3) +
+  geom_text(data = labels_map, aes(x, y, label = label),
+            size = 2.85, lineheight = 0.96, fontface = "bold", colour = ink) +
+  scale_fill_manual(values = map_colours) +
+  facet_wrap(~panel, nrow = 1) +
+  coord_equal(xlim = c(0, 49), ylim = c(1.4, 49), expand = FALSE) +
+  theme_void(base_family = font_family) +
+  theme(legend.position = "none", panel.background = element_rect(fill = "#F6F8F6", colour = NA),
+        strip.background = element_rect(fill = "#E8EEEA", colour = NA),
+        strip.text = element_text(size = 10.4, colour = ink, face = "bold", margin = margin(2,0,2,0)),
+        panel.spacing = unit(9, "pt"), plot.margin = margin(0, 0, 3, 0))
+calendar <- borough_month
+calendar$month_no <- as.integer(substr(calendar$month, 6, 7))
+calendar$borough <- factor(calendar$borough, levels = rev(c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")))
+strip <- ggplot(calendar, aes(month_no, borough)) +
+  geom_tile(aes(fill = cluster_name), width = 0.96, height = 0.89) +
+  geom_text(aes(label = permit_count), colour = ink, size = 2.75) +
+  scale_fill_manual(values = map_colours) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb, position = "top", expand = expansion(add = 0.52)) +
+  scale_y_discrete(expand = expansion(add = 0.48)) +
+  labs(title = "Monthly permit counts and cluster assignments, 2024") + panel_theme +
+  theme(axis.text.y = element_text(size = 8, colour = ink),
+        axis.text.x = element_text(size = 8), plot.margin = margin(4, 1, 0, 0))
+legend_plot <- ggplot(data.frame(x = c(0.8, 6.0), cluster_name = factor(cluster_names, levels = cluster_names), legend_text = legend_text),
+                      aes(x, 1)) +
+  geom_point(aes(fill = cluster_name), shape = 22, size = 4.1, colour = "#91A5A2", stroke = 0.3) +
+  geom_text(aes(label = legend_text), hjust = 0, nudge_x = 0.36, size = 3.1, colour = ink) +
+  scale_fill_manual(values = map_colours) + coord_cartesian(xlim = c(0.6,16), expand = FALSE) +
+  theme_void() + theme(legend.position = "none")
+figure2 <- arrangeGrob(
+  figure_title("Staten Island changed clusters at the same permit count",
+               "January and July each had three permits in Staten Island. Color shows cluster membership."),
+  maps, legend_plot, strip,
+  source_line("Sources: NYC Open Data (filming permits) and NYC Department of City Planning (borough boundaries)."),
+  ncol = 1, heights = unit.c(unit(0.51,"in"), unit(1,"null"), unit(0.22,"in"),
+                              unit(1.45,"in"), unit(0.20,"in")))
+ggsave("results/Figure_2_Borough_Month.png", figure2, width = 7.2, height = 5.35,
+       dpi = 360, device = ragg::agg_png, bg = "white")
+grid.newpage()
+grid.draw(figure2)
+```
+
+
+
+# Discussion
+
+The film-heavy cluster captured a pattern concentrated in months with very few permits. In October, November, and December, Staten Island recorded one permit per month, each classified as Film. A single permit therefore accounted for the entire monthly mix. By comparison, all four other boroughs stayed in C2 throughout the year. The TV-led label describes the cluster average. Individual months within C2 varied in their mix of productions.
+
+Staten Island also illustrates what production mix adds to a comparison based on volume. January and July each had three permits. All three January permits were for film, placing January in C1, while all three July permits were for television, placing July in C2 (@fig-borough-month). With only three permits in a month, a difference of one permit in a category corresponds to about 33 percentage points at the same total volume.
+
+City planners could report monthly permit totals alongside counts and shares by production category. In Staten Island, this would make the shift from film to television visible even though the total was identical in both months. For researchers comparing boroughs, the counts also show whether a large difference in shares reflects a few permits or dozens.
+
+The records describe authorized activity. A production can obtain several permits, and the data cannot establish how many distinct productions filmed on location or completed filming. The observations also cover only 2024. Applying the same definitions to several years would help assess whether the late-year pattern in Staten Island recurs or was specific to that year.
+
+# References and Reproducibility
+
+## References
+
+Mayor’s Office of Media and Entertainment. (n.d.). *Film permits* [Data set]. NYC Open Data. Retrieved December 8, 2026, from <https://data.cityofnewyork.us/d/tg4x-b46p>.
+
+New York City Department of City Planning. (n.d.). *Borough boundaries* [Map data]. Cartographic outlines from the [Click That Hood geographic data archive](https://github.com/codeforgermany/click_that_hood/blob/main/public/data/new-york-city-boroughs.geojson).
+
+## Data and Code Availability
+
+Download the `Final_Project` folder from <https://github.com/zkb2580/surv727>.
+
+Follow the setup instructions in `README.md`. Keep the report source (`SURV727_Filming_Permits.qmd`) and the data snapshot (`NYC_Filming_Permits_Borough_Month_2024.csv`) together. From that folder, run the following command.
+
+```bash
+quarto render SURV727_Filming_Permits.qmd
+```
+
+Quarto generates the PDF and writes the cluster assignments, summary table, and both figures to `results/`. The default render uses the snapshot. The source includes an optional API query to retrieve the underlying permit records.
+
+## AI Use Statement
+
+I used ChatGPT (OpenAI) to help me revise and debug the R code in this Quarto report.
